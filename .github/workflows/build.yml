@@ -1,0 +1,117 @@
+name: Sync upstream and build unsigned IPA
+
+on:
+  schedule:
+    # Every Monday 01:00 UTC = 09:00 Asia/Singapore (before the source sync at 10:00)
+    - cron: "0 1 * * 1"
+  workflow_dispatch:
+    inputs:
+      force:
+        description: "Rebuild even if upstream has not changed"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sync-and-build
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Sync upstream (Reukix/Reloc)
+        id: sync
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git remote add upstream https://github.com/Reukix/Reloc.git 2>/dev/null || true
+          git fetch upstream main
+          UPSTREAM_SHA=$(git rev-parse upstream/main)
+          echo "upstream_sha=$UPSTREAM_SHA" >> "$GITHUB_OUTPUT"
+          echo "upstream_short=$(git rev-parse --short=7 upstream/main)" >> "$GITHUB_OUTPUT"
+          if git merge-base --is-ancestor upstream/main HEAD; then
+            echo "Upstream already merged, no source change."
+          else
+            git merge --no-edit -m "Sync upstream Reukix/Reloc@${UPSTREAM_SHA:0:7}" upstream/main
+            git push origin HEAD:main
+            echo "Merged upstream $UPSTREAM_SHA"
+          fi
+
+      - name: Decide whether to build
+        id: decide
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          FORCE: ${{ inputs.force }}
+        run: |
+          TAG="build-${{ steps.sync.outputs.upstream_short }}"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          if [ "$FORCE" != "true" ] && gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Release $TAG already exists and upstream unchanged; skipping build."
+            echo "build=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "build=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Inject MFi credentials if provided
+        if: steps.decide.outputs.build == 'true'
+        env:
+          MFI_CERT_B64: ${{ secrets.MFI_CERTIFICATE_P7B_B64 }}
+          MFI_KEY_B64: ${{ secrets.MFI_IDENTITY_PK8_B64 }}
+        run: |
+          if [ -n "$MFI_CERT_B64" ] && [ -n "$MFI_KEY_B64" ]; then
+            mkdir -p Reloc/Resources/MFi
+            echo "$MFI_CERT_B64" | tr -d ' \n\r\t' | base64 -d > Reloc/Resources/MFi/certificate.p7b
+            echo "$MFI_KEY_B64" | tr -d ' \n\r\t' | base64 -d > Reloc/Resources/MFi/identity.pk8
+            ls -l Reloc/Resources/MFi/
+            echo "MFi credentials injected from secrets."
+          else
+            echo "::warning::No MFi credentials in secrets; the IPA will build and install, but accessory authentication (core location injection) will likely not work."
+          fi
+
+      - name: Build unsigned
+        if: steps.decide.outputs.build == 'true'
+        run: |
+          xcodebuild build \
+            -project Reloc.xcodeproj \
+            -target Reloc \
+            -configuration Release \
+            -sdk iphoneos \
+            SYMROOT="$PWD/build/Products" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY=""
+
+      - name: Package IPA
+        if: steps.decide.outputs.build == 'true'
+        id: package
+        run: |
+          APP=$(find build/Products/Release-iphoneos -maxdepth 1 -name "*.app" | head -1)
+          echo "App: $APP"
+          VERSION=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$APP/Info.plist")
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          rm -rf build/Payload && mkdir -p build/Payload
+          ditto "$APP" "build/Payload/$(basename "$APP")"
+          (cd build && zip -qr Reloc.ipa Payload)
+          ls -lh build/Reloc.ipa
+
+      - name: Publish release
+        if: steps.decide.outputs.build == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          TAG="${{ steps.decide.outputs.tag }}"
+          gh release delete "$TAG" --yes --cleanup-tag 2>/dev/null || true
+          gh release create "$TAG" build/Reloc.ipa \
+            --title "Reloc ${{ steps.package.outputs.version }} (unsigned, upstream ${{ steps.sync.outputs.upstream_short }})" \
+            --notes "Unsigned IPA built by GitHub Actions from Reukix/Reloc@${{ steps.sync.outputs.upstream_sha }}.
+
+          Note: MFi credential files (certificate.p7b / identity.pk8) are not in the upstream source. Unless they are provided via repository secrets, this build installs but accessory authentication (core location injection) will likely not work. Sign with AltStore/SideStore before installing."
